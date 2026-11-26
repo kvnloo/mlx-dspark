@@ -260,3 +260,19 @@ def small_window(kv, window: int):
     if isinstance(kv, vlm_cache.RotatingKVCache):
         return type(kv)(max_size=window, keep=0)
     return type(kv)(window)
+
+
+# -- optional hybrid-state helpers (FlashStates; see gdn_compact_spec) ----------------------------
+def export_checkpoint(caches: list, num_tokens: int = 0):
+    """Snapshot the recurrent / conv half of each layer-visit cache (``CacheList(kv, conv)``); the
+    attention caches above are skipped. Pair with ``gdn_compact_spec.restore_recurrent_caches``.
+    Nothing here runs unless called."""
+    from . import gdn_compact_spec as G
+
+    return G.snapshot_recurrent_caches(caches, num_tokens)
+
+
+def fold_accepted_state(manager, req: str, inputs, emitted, stop_ids=(), budget=None):
+    """Commit a verify step on a ``CompactSpecStateManager`` (one state slot per request instead of
+    ``1 + draft_len`` snapshots): folds only the inputs whose outputs survive the stop/budget cut."""
+    return manager.fold_accepted(req, inputs, emitted, stop_ids, budget)
