@@ -1181,7 +1181,7 @@ def refuse_remote_code(path: str, repo_or_path: str) -> None:
 
 def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False,
                 kv_bits: int | None = None, kv_group_size: int = 64,
-                target_bits: int | None = None):
+                target_bits: int | None = None, quant_profile: str | None = None):
     """Return (Target, tokenizer). Routes text models to mlx-lm and multimodal/unified
     models (Gemma-4) to mlx-vlm (see :func:`_route_target`), then wraps in a family-aware
     Target (hidden-state tap). ``require_tap=True`` (any drafter mode) additionally probes
@@ -1236,11 +1236,13 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
         _register_nanbeige()
 
     refuse_remote_code(path, repo_or_path)
-    if target_bits and not supports_target_bits(cfg):
-        print(f"[mlx-dspark] target bits {target_bits} ignored for {repo_or_path}: the option "
+    if (target_bits or quant_profile) and not supports_target_bits(cfg):
+        opt = f"quant_profile={quant_profile!r}" if quant_profile else f"target bits {target_bits}"
+        print(f"[mlx-dspark] {opt} ignored for {repo_or_path}: the option "
               "applies to Inkling 2 targets (their checkpoint keeps the attention and output "
               "head in bf16). Loading it as published.", file=sys.stderr)
         target_bits = None
+        quant_profile = None
     if str(cfg.get("model_type", "")).startswith("inkling2"):
         from .inkling import MLX_VLM_HINT, mlx_vlm_supports_inkling2
 
@@ -1283,7 +1285,7 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
             ) from e
         tokenizer = getattr(processor, "tokenizer", processor)
     target = Target(model, tokenizer, kv_bits=kv_bits, kv_group_size=kv_group_size,
-                    target_bits=target_bits)
+                    target_bits=target_bits, quant_profile=quant_profile)
     if require_tap:
         target.verify_tap()
     return target, tokenizer
