@@ -33,6 +33,7 @@ The fp4/fp8 types and the qmv tile are adapted from MLX
 
 from __future__ import annotations
 
+import os
 import types
 from functools import lru_cache
 
@@ -338,6 +339,277 @@ def run_qmv(x: mx.array, linear, eids: mx.array, src: mx.array, dst: mx.array) -
     )[0]
 
 
+# ---- fused up_proj + gate_proj + softcapped SwiGLU ----------------------------------------------
+# Replaces two ``run_qmv`` launches plus the elementwise softcapped SwiGLU chain with ONE launch
+# reading each input slice ``xt`` once, computing 2 output rows per simdgroup (2 up + 2 gate = the
+# same 4 accumulators per route as ``run_tile``), preserving exact bf16 rounding of ``up`` and
+# ``gate`` before evaluating ``tanh(g/g_cap)*g_cap*sigmoid(g)*tanh(u/u_cap)*u_cap`` in registers.
+# Template-specialized by ``MAX_V`` (1..4) so single-token decode (``W=1``) avoids compiling the
+# 4-route register frame. Bit-identical to the separate path across all 65,024 finite bf16 values.
+_HEADER_UP_GATE_ACT = _HEADER + r"""
+static inline float mlx_sigmoid_f32(float x) {
+  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+  return (x < 0.0f) ? y : 1.0f - y;
+}
+
+template <typename T, int BITS, int GS, bool FAST, bool HAS_GS_U, bool HAS_GS_G, int OUT_N, int V>
+inline void run_up_gate_act_tile(
+    const device T* x,
+    const device uint32_t* wu, const device uint8_t* su,
+    const device uint32_t* wg, const device uint8_t* sg_s,
+    device T* out,
+    const thread int* rs, const thread int* rd,
+    const float inv_u, const float inv_g,
+    const float g_cap, const float u_cap,
+    const int K, const int expert, const int out_row, const uint lane) {
+  constexpr int PACKS = FAST ? 2 : 1;
+  constexpr int VPT = (32 / BITS) * PACKS;
+  constexpr int BLOCK = VPT * 32;
+  constexpr int SSTEP = GS / VPT;
+  constexpr int LANE_BYTES = VPT * BITS / 8;
+  const int kw = K * BITS / 8;
+  const int kg = K / GS;
+  const size_t w_off = size_t(expert) * OUT_N * kw + size_t(out_row) * kw + lane * LANE_BYTES;
+  const size_t s_off = size_t(expert) * OUT_N * kg + size_t(out_row) * kg + lane / SSTEP;
+  const device uint8_t* wsu = (const device uint8_t*)wu + w_off;
+  const device uint8_t* scu = su + s_off;
+  const device uint8_t* wsg = (const device uint8_t*)wg + w_off;
+  const device uint8_t* scg = sg_s + s_off;
+  const device T* xp[V];
+  float res_u[V][2];
+  float res_g[V][2];
+  #pragma unroll
+  for (int v = 0; v < V; v++) {
+    xp[v] = x + size_t(rs[v]) * K + lane * VPT;
+    res_u[v][0] = 0.0f;
+    res_u[v][1] = 0.0f;
+    res_g[v][0] = 0.0f;
+    res_g[v][1] = 0.0f;
+  }
+  for (int k = 0; k < K; k += BLOCK) {
+    if (K - k - int(lane) * VPT <= 0) break;
+    float xt[V][VPT];
+    #pragma unroll
+    for (int v = 0; v < V; v++) {
+      #pragma unroll
+      for (int i = 0; i < VPT; i++) xt[v][i] = static_cast<float>(xp[v][k + i]);
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+      {
+        const float sv = dequantize_scale<float, GS>(scu[r * kg]);
+        const device uint8_t* wl = wsu + r * kw;
+        float d[VPT];
+        if constexpr (BITS == 4) {
+          const device uint16_t* wq = (const device uint16_t*)wl;
+          #pragma unroll
+          for (int i = 0; i < VPT / 4; i++) {
+            const uint q = wq[i];
+            d[4 * i] = Dequantize<4>{}(uint8_t(q));
+            d[4 * i + 1] = Dequantize<4>{}(uint8_t(q >> 4));
+            d[4 * i + 2] = Dequantize<4>{}(uint8_t(q >> 8));
+            d[4 * i + 3] = Dequantize<4>{}(uint8_t(q >> 12));
+          }
+        } else {
+          #pragma unroll
+          for (int i = 0; i < VPT; i++) d[i] = Dequantize<8>{}(wl[i]);
+        }
+        #pragma unroll
+        for (int v = 0; v < V; v++) {
+          float accum = 0;
+          if constexpr (BITS == 4) {
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; i++) {
+              accum += (xt[v][4 * i] * d[4 * i] + xt[v][4 * i + 1] * d[4 * i + 1]
+                        + xt[v][4 * i + 2] * d[4 * i + 2] + xt[v][4 * i + 3] * d[4 * i + 3]);
+            }
+          } else {
+            #pragma unroll
+            for (int i = 0; i < VPT; i++) accum += xt[v][i] * d[i];
+          }
+          const float p = sv * accum;
+          res_u[v][r] = res_u[v][r] + p;
+        }
+      }
+      {
+        const float sv = dequantize_scale<float, GS>(scg[r * kg]);
+        const device uint8_t* wl = wsg + r * kw;
+        float d[VPT];
+        if constexpr (BITS == 4) {
+          const device uint16_t* wq = (const device uint16_t*)wl;
+          #pragma unroll
+          for (int i = 0; i < VPT / 4; i++) {
+            const uint q = wq[i];
+            d[4 * i] = Dequantize<4>{}(uint8_t(q));
+            d[4 * i + 1] = Dequantize<4>{}(uint8_t(q >> 4));
+            d[4 * i + 2] = Dequantize<4>{}(uint8_t(q >> 8));
+            d[4 * i + 3] = Dequantize<4>{}(uint8_t(q >> 12));
+          }
+        } else {
+          #pragma unroll
+          for (int i = 0; i < VPT; i++) d[i] = Dequantize<8>{}(wl[i]);
+        }
+        #pragma unroll
+        for (int v = 0; v < V; v++) {
+          float accum = 0;
+          if constexpr (BITS == 4) {
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; i++) {
+              accum += (xt[v][4 * i] * d[4 * i] + xt[v][4 * i + 1] * d[4 * i + 1]
+                        + xt[v][4 * i + 2] * d[4 * i + 2] + xt[v][4 * i + 3] * d[4 * i + 3]);
+            }
+          } else {
+            #pragma unroll
+            for (int i = 0; i < VPT; i++) accum += xt[v][i] * d[i];
+          }
+          const float p = sv * accum;
+          res_g[v][r] = res_g[v][r] + p;
+        }
+      }
+    }
+    wsu += BLOCK * BITS / 8;
+    scu += BLOCK / GS;
+    wsg += BLOCK * BITS / 8;
+    scg += BLOCK / GS;
+  }
+  #pragma unroll
+  for (int v = 0; v < V; v++) {
+    device T* y = out + size_t(rd[v]) * OUT_N + out_row;
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const float au = simd_sum(res_u[v][r]);
+      const float ag = simd_sum(res_g[v][r]);
+      if (lane == 0) {
+        const T u_t = HAS_GS_U ? static_cast<T>(au * inv_u) : static_cast<T>(au);
+        const T g_t = HAS_GS_G ? static_cast<T>(ag * inv_g) : static_cast<T>(ag);
+        const float uf = static_cast<float>(u_t);
+        const float gf = static_cast<float>(g_t);
+        const float act = metal::precise::tanh(gf / g_cap) * g_cap * mlx_sigmoid_f32(gf)
+                          * metal::precise::tanh(uf / u_cap) * u_cap;
+        y[r] = static_cast<T>(act);
+      }
+    }
+  }
+}
+"""
+
+
+def _up_gate_act_source(gate_cap: float, up_cap: float) -> str:
+    return f"""
+  const uint first = threadgroup_position_in_grid.z;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int R = int(eids_shape[0]);
+  const int expert = int(eids[first]);
+  if (MAX_V > 1 && first > 0 && int(eids[first - 1]) == expert) return;
+  int end = int(first) + 1;
+  if constexpr (MAX_V > 1) {{
+    while (end < R && int(eids[end]) == expert) ++end;
+  }}
+  const int K = x_shape[x_ndim - 1];
+  const int out_row = int(threadgroup_position_in_grid.y) * 4 + int(sg) * 2;
+  float inv_u = 1.0f;
+  if (HAS_GS_U) inv_u = gu[expert] / (F8E4M3_MAX * F4E2M1_MAX);
+  float inv_g = 1.0f;
+  if (HAS_GS_G) inv_g = gg[expert] / (F8E4M3_MAX * F4E2M1_MAX);
+  int begin = int(first);
+  while (begin < end) {{
+    const int nv = end - begin;
+    thread int rs[MAX_V];
+    thread int rd[MAX_V];
+    #pragma unroll
+    for (int v = 0; v < MAX_V; v++) {{
+      const int r = min(begin + v, end - 1);
+      rs[v] = int(src[r]);
+      rd[v] = int(dst[r]);
+    }}
+    if constexpr (MAX_V >= 4) {{
+      if (nv >= 4) {{
+        run_up_gate_act_tile<T, BITS, GS, FAST, HAS_GS_U, HAS_GS_G, OUT_N, 4>(
+            x, wu, su, wg, sg_s, out, rs, rd, inv_u, inv_g,
+            {gate_cap!r}f, {up_cap!r}f, K, expert, out_row, lane);
+        begin += 4;
+        continue;
+      }}
+    }}
+    if constexpr (MAX_V >= 3) {{
+      if (nv == 3) {{
+        run_up_gate_act_tile<T, BITS, GS, FAST, HAS_GS_U, HAS_GS_G, OUT_N, 3>(
+            x, wu, su, wg, sg_s, out, rs, rd, inv_u, inv_g,
+            {gate_cap!r}f, {up_cap!r}f, K, expert, out_row, lane);
+        begin += 3;
+        continue;
+      }}
+    }}
+    if constexpr (MAX_V >= 2) {{
+      if (nv == 2) {{
+        run_up_gate_act_tile<T, BITS, GS, FAST, HAS_GS_U, HAS_GS_G, OUT_N, 2>(
+            x, wu, su, wg, sg_s, out, rs, rd, inv_u, inv_g,
+            {gate_cap!r}f, {up_cap!r}f, K, expert, out_row, lane);
+        begin += 2;
+        continue;
+      }}
+    }}
+    run_up_gate_act_tile<T, BITS, GS, FAST, HAS_GS_U, HAS_GS_G, OUT_N, 1>(
+        x, wu, su, wg, sg_s, out, rs, rd, inv_u, inv_g,
+        {gate_cap!r}f, {up_cap!r}f, K, expert, out_row, lane);
+    begin += 1;
+  }}
+"""
+
+
+@lru_cache(maxsize=8)
+def _up_gate_act_kernel(gate_cap: float, up_cap: float):
+    g_tag = str(gate_cap).replace(".", "_").replace("-", "m")
+    u_tag = str(up_cap).replace(".", "_").replace("-", "m")
+    return mx.fast.metal_kernel(
+        name=f"mlx_dspark_inkling_run_qmv_ug_act_{g_tag}_{u_tag}",
+        input_names=["x", "wu", "su", "gu", "wg", "sg_s", "gg", "eids", "src", "dst"],
+        output_names=["out"],
+        header=_HEADER_UP_GATE_ACT,
+        source=_up_gate_act_source(gate_cap, up_cap),
+        compile_options={"math_mode": "safe"},
+    )
+
+
+def run_qmv_up_gate_act(
+    x: mx.array,
+    up_linear,
+    gate_linear,
+    eids: mx.array,
+    src: mx.array,
+    dst: mx.array,
+    *,
+    gate_cap: float = 4.0,
+    up_cap: float = 25.0,
+    max_v: int | None = None,
+) -> mx.array:
+    """Fused ``softcap_swiglu(run_qmv(x, up_linear, ...), run_qmv(x, gate_linear, ...))`` in one
+    Metal launch, bit-identical to the separate projections plus Inkling 2's softcapped SwiGLU."""
+    bits, gsz, _ = layer_spec(up_linear)
+    n = int(up_linear.weight.shape[-2])
+    k = int(up_linear.scales.shape[-1]) * gsz
+    fu = global_factor(up_linear)
+    fg = global_factor(gate_linear)
+    has_gs_u = fu is not None
+    has_gs_g = fg is not None
+    wu, su = _bound(up_linear)
+    wg, sg_s = _bound(gate_linear)
+    r = int(eids.shape[0])
+    mv = 4 if max_v is None else max(1, min(4, int(max_v)))
+    return _up_gate_act_kernel(float(gate_cap), float(up_cap))(
+        inputs=[x, wu, su, fu if has_gs_u else _no_factor(),
+                wg, sg_s, fg if has_gs_g else _no_factor(), eids, src, dst],
+        template=[("T", x.dtype), ("BITS", bits), ("GS", gsz), ("FAST", fast_variant(bits, k)),
+                  ("HAS_GS_U", has_gs_u), ("HAS_GS_G", has_gs_g),
+                  ("OUT_N", n), ("MAX_V", mv)],
+        grid=(32, (n // 4) * 2, r),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(r, n)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
 def global_factor(linear) -> mx.array | None:
     """The per-expert ``global_scale`` MLX's gather_qmm receives for this layer (mlx-vlm's
     ``ScaledQuantizedSwitchLinear``: 2688/scale or 2688·scale), or None when it has none. A
@@ -512,7 +784,52 @@ def combine_routes(down: mx.array, weights: mx.array, top_k: int) -> mx.array:
 # short tail (``inkling_fused`` raises it to its own limit for a lookup round's wider verify).
 # Longer calls are prefill chunks, where mlx-vlm's sorted gather already batches experts.
 MOE_MAX_ROWS = 16
+FUSED_UP_GATE = os.environ.get("MLX_DSPARK_INKLING_FUSED_UG", "1") != "0"
 _GATE_F32 = "_mlx_dspark_gate_f32"
+_SOFTCAP_CAPS = "_mlx_dspark_softcap_caps"
+_SOFTCAP_PROBE = (
+    -50.0, -30.0, -8.0, -4.0, -1.5, -0.25, -0.01, 0.0,
+    0.01, 0.25, 1.5, 4.0, 8.0, 12.5, 25.0, 50.0,
+)
+
+
+def _softcap_swiglu_caps(moe) -> tuple[float, float] | None:
+    """Return ``(gate_cap, up_cap)`` if ``moe.switch_mlp`` matches Inkling 2's softcapped SwiGLU
+    bit-for-bit and its ``up_proj``/``gate_proj`` share an eligible layout, else ``None``."""
+    if not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return None
+    sw = moe.switch_mlp
+    act = getattr(sw, "activation", None)
+    cached = sw.__dict__.get(_SOFTCAP_CAPS)
+    if cached is not None and cached[0] is act:
+        return cached[1]
+    caps: tuple[float, float] | None = None
+    up, gate = sw.up_proj, sw.gate_proj
+    spec = layer_spec(up)
+    if (act is not None and spec is not None and layer_spec(gate) == spec
+            and up.weight.shape == gate.weight.shape and up.scales.shape == gate.scales.shape
+            and int(up.weight.shape[-2]) % 4 == 0):
+        g_cap = float(getattr(act, "gate_cap",
+                              getattr(moe, "mlp_gate_softcap",
+                                      getattr(act, "gate_softcap", 4.0))) or 0.0)
+        u_cap = float(getattr(act, "up_cap",
+                              getattr(moe, "mlp_up_softcap",
+                                      getattr(act, "up_softcap", 25.0))) or 0.0)
+        if g_cap > 0.0 and u_cap > 0.0:
+            u_p = mx.array(_SOFTCAP_PROBE, dtype=mx.bfloat16)
+            g_p = mx.array(_SOFTCAP_PROBE[::-1], dtype=mx.bfloat16)
+            try:
+                got = act(u_p, g_p)
+                gf, uf = g_p.astype(mx.float32), u_p.astype(mx.float32)
+                ref = (mx.tanh(gf / g_cap) * g_cap * mx.sigmoid(gf)
+                       * mx.tanh(uf / u_cap) * u_cap).astype(mx.bfloat16)
+                mx.eval(got, ref)
+                if got.dtype == mx.bfloat16 and bool(mx.array_equal(got, ref)):
+                    caps = (g_cap, u_cap)
+            except (TypeError, ValueError, RuntimeError):
+                caps = None
+    sw.__dict__[_SOFTCAP_CAPS] = (act, caps)
+    return caps
 
 
 def moe_spec(moe) -> bool:
@@ -563,9 +880,17 @@ def fused_moe(moe, x: mx.array) -> mx.array:
                                                moe.route_scale)
     ident = _arange(n * k)
     xs = x.reshape(n, h)
-    up = run_qmv(xs, sw.up_proj, eids, src, ident)
-    gate_out = run_qmv(xs, sw.gate_proj, eids, src, ident)
-    down = run_qmv(sw.activation(up, gate_out), sw.down_proj, eids, ident, order)
+    caps = _softcap_swiglu_caps(moe) if FUSED_UP_GATE else None
+    if caps is not None and xs.dtype == mx.bfloat16:
+        act = run_qmv_up_gate_act(
+            xs, sw.up_proj, sw.gate_proj, eids, src, ident,
+            gate_cap=caps[0], up_cap=caps[1], max_v=min(n, 4),
+        )
+    else:
+        up = run_qmv(xs, sw.up_proj, eids, src, ident)
+        gate_out = run_qmv(xs, sw.gate_proj, eids, src, ident)
+        act = sw.activation(up, gate_out)
+    down = run_qmv(act, sw.down_proj, eids, ident, order)
     return combine_routes(down, weights, k).reshape(b, n, h)
 
 

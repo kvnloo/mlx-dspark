@@ -474,6 +474,93 @@ def test_expert_views_bind_the_same_weights_and_come_off_again():
 
 
 @metal
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+def test_fused_up_gate_act_matches_separate_path_and_caches_off_parameters(mode, monkeypatch):
+    from mlx_dspark import inkling_kernels as K
+
+    moe, stock_row = _fake_moe(mode)
+    a, b, c = (mx.random.normal((1, 1, 256), key=mx.random.key(i)).astype(mx.bfloat16)
+               for i in (21, 22, 23))
+    # Covers W=1 (MAX_V=1), W=2 (MAX_V=2), W=4, W=8 (repeated routes of length 1..5)
+    for rows in ([a], [a, b], [a, b, b, c], [a, a, a, a, a, b, b, c]):
+        x = mx.concatenate(rows, axis=1)
+        monkeypatch.setattr(K, "FUSED_UP_GATE", True)
+        got_fused = K.fused_moe(moe, x)
+        monkeypatch.setattr(K, "FUSED_UP_GATE", False)
+        got_sep = K.fused_moe(moe, x)
+        ref = mx.concatenate([stock_row(r) for r in rows], axis=1)
+        mx.eval(got_fused, got_sep, ref)
+        assert bool(mx.array_equal(got_fused, got_sep)), (mode, len(rows))
+        assert bool(mx.array_equal(got_fused, ref)), (mode, len(rows))
+    assert K._softcap_swiglu_caps(moe) == (4.0, 25.0)
+    assert "_mlx_dspark_softcap_caps" not in moe.switch_mlp.parameters()
+
+
+@metal
+def test_fused_moe_falls_back_for_custom_activation():
+    from mlx_dspark import inkling_kernels as K
+
+    moe, _ = _fake_moe("nvfp4")
+    moe.switch_mlp.activation = lambda u, g: (nn.silu(g.astype(mx.float32)) * u.astype(mx.float32)).astype(g.dtype)
+    assert K._softcap_swiglu_caps(moe) is None
+    x = mx.random.normal((1, 4, 256), key=mx.random.key(31)).astype(mx.bfloat16)
+    got = K.fused_moe(moe, x)
+    # Force separate path explicitly and verify identical output
+    prev = K.FUSED_UP_GATE
+    try:
+        K.FUSED_UP_GATE = False
+        ref = K.fused_moe(moe, x)
+    finally:
+        K.FUSED_UP_GATE = prev
+    mx.eval(got, ref)
+    assert bool(mx.array_equal(got, ref))
+
+
+@metal
+def test_softcap_swiglu_detects_real_mlx_vlm_module_with_custom_caps():
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.inkling2.language import SoftcappedSwiGLU
+
+    from mlx_dspark import inkling_kernels as K
+
+    moe, _ = _fake_moe("nvfp4")
+    moe.switch_mlp.activation = SoftcappedSwiGLU(
+        SimpleNamespace(mlp_gate_softcap=6.0, mlp_up_softcap=20.0)
+    )
+    assert K._softcap_swiglu_caps(moe) == (6.0, 20.0)
+    x = mx.random.normal((1, 4, 256), key=mx.random.key(51)).astype(mx.bfloat16)
+    got = K.fused_moe(moe, x)
+    prev = K.FUSED_UP_GATE
+    try:
+        K.FUSED_UP_GATE = False
+        ref = K.fused_moe(moe, x)
+    finally:
+        K.FUSED_UP_GATE = prev
+    mx.eval(got, ref)
+    assert bool(mx.array_equal(got, ref))
+
+
+@metal
+def test_run_qmv_up_gate_act_direct_duplicate_experts_and_custom_caps():
+    from mlx_dspark import inkling_kernels as K
+
+    moe, _ = _fake_moe("nvfp4")
+    sw = moe.switch_mlp
+    x = mx.random.normal((5, 256), key=mx.random.key(41)).astype(mx.bfloat16)
+    # Run lengths of 1, 2, 3, and 5 (>4 loop wrap) with non-trivial dst permutation
+    eids = mx.array([0, 2, 2, 3, 3, 3, 7, 7, 7, 7, 7], dtype=mx.int32)
+    src = mx.array([0, 1, 2, 0, 2, 4, 0, 1, 2, 3, 4], dtype=mx.int32)
+    dst = mx.array([10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0], dtype=mx.int32)
+    got = K.run_qmv_up_gate_act(x, sw.up_proj, sw.gate_proj, eids, src, dst, gate_cap=6.0, up_cap=20.0)
+    u = K.run_qmv(x, sw.up_proj, eids, src, dst).astype(mx.float32)
+    g = K.run_qmv(x, sw.gate_proj, eids, src, dst).astype(mx.float32)
+    ref = (mx.tanh(g / 6.0) * 6.0 * mx.sigmoid(g) * mx.tanh(u / 20.0) * 20.0).astype(mx.bfloat16)
+    mx.eval(got, ref)
+    assert bool(mx.array_equal(got, ref))
+
+
+@metal
 def test_head_f32_matches_fp32_and_is_row_invariant():
     from mlx_dspark.inkling_kernels import head_f32
 
