@@ -86,3 +86,41 @@ def test_from_dspark_summary_and_emit():
 
     fail = om.from_dspark_summary({"prompt_tps": 400.0})
     assert fail == om.failure_payload("missing decode throughput field (decode_tok_s / tok_s / gen_tps)")
+
+
+def test_octave_inkling_bench_cli_dry_run_and_layer_bits_json(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "octave_inkling_bench.py"
+    bits_file = tmp_path / "fisher_bits.json"
+    bits_file.write_text(
+        json.dumps({"layer_bits": {"0": 6, "22": 0, "23": 0}, "head_bits": 8}),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--dry-run",
+            "--quant-profile",
+            "protect_gate",
+            "--layer-bits-json",
+            str(bits_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    assert out["ok"] is True and out["dry_run"] is True
+    assert out["descriptor"]["layer_bits"][0] == 6
+    assert out["descriptor"]["layer_bits"][22:] == [0, 0]
+    assert out["descriptor"]["head_bits"] == 8
+
+    bad = subprocess.run(
+        [sys.executable, str(script), "--dry-run", "--quant-profile", "does_not_exist"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert json.loads(bad.stdout.strip().splitlines()[-1])["ok"] is False
