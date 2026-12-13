@@ -34,6 +34,7 @@ The fp4/fp8 types and the qmv tile are adapted from MLX
 from __future__ import annotations
 
 import types
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 
 import mlx.core as mx
@@ -1020,17 +1021,115 @@ def fold_argmax(latent: mx.array, fold, fold_b: mx.array, base: mx.array, bits: 
 # 0.93 GB, against 1.84 GB of experts — two thirds of the traffic of a decode step.
 DENSE_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
 DENSE_BITS = (8,)          # 4 was measured and is not offered (see install_dense_bits)
+LAYER_DENSE_BITS = (0, 4, 6, 8)   # per-layer opt-in bits (0 = keep bf16 untouched)
+HEAD_DENSE_BITS = (0, 6, 8)       # output-head opt-in bits (0 = keep bf16 untouched)
 _DENSE = "_mlx_dspark_dense_bits"
+_DENSE_POLICY = "_mlx_dspark_dense_policy"
 _DENSE_HEAD = "_mlx_dspark_dense_head"
 _DENSE_HEAD_KERNEL = "_mlx_dspark_dense_head_kernel"     # head_q8_f32 serves short calls (A/B flag)
 
+# Named Inkling-2-Mini sensitivity-aware dense quantization profiles:
+# - uniform8: legacy uniform 8-bit on every layer and the output head
+# - protect_gate: keep final coherence/thinking-trigger layers (22-23 on Inkling-2-Mini) in bf16
+# - core_6_outer_8: 3x loop-core (6-17, 75% of visits) at 6-bit, outer layers (0-5, 18-23) + head 8-bit
+# - loop_mixed_6_8: 1x prelude/coda layers at 6-bit, 3x loop-core (6-17) at 8-bit, gate (22-23) bf16
+# - loop_mixed_4_8: 1x prelude/coda layers at 4-bit, 3x loop-core (6-17) at 8-bit, gate (22-23) bf16
+INKLING_QUANT_PROFILES: dict[str, dict[str, int]] = {
+    "uniform8": {"outer_bits": 8, "core_bits": 8, "gate_bits": 8, "head_bits": 8},
+    "protect_gate": {"outer_bits": 8, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
+    "core_6_outer_8": {"outer_bits": 8, "core_bits": 6, "gate_bits": 8, "head_bits": 8},
+    "loop_mixed_6_8": {"outer_bits": 6, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
+    "loop_mixed_4_8": {"outer_bits": 4, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
+}
 
-def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
-                       fast_head: bool = True) -> int:
-    """Quantize IN PLACE (affine, like any ``-8bit`` MLX model) each layer's five large attention
-    projections and give the logits an 8-bit copy of the output head. The experts, the small
-    position / sink projections, the embeddings and the drafter are untouched, and ``lm_head``
-    itself stays (drafters bind the raw head). Returns how many matrices were quantized.
+
+def resolve_dense_bit_plan(
+    num_layers: int,
+    *,
+    bits: int | None = None,
+    quant_profile: str | None = None,
+    layer_bits: Mapping[int, int] | None = None,
+    head_bits: int | None = None,
+    loop_core: tuple[int, int] | None = None,
+    protected_layers: Iterable[int] | None = None,
+) -> tuple[tuple[int, ...], int, str]:
+    """Resolve an explicit per-layer dense quantization plan ``(per_layer_bits, head_bits, tag)``.
+
+    Pure-Python helper (safe without weights). Bare uniform ``bits=4`` (without ``quant_profile``
+    or explicit ``layer_bits``) stays rejected to preserve the lossless/fidelity guardrails.
+    """
+    if num_layers <= 0:
+        raise ValueError(f"num_layers must be positive (got {num_layers})")
+
+    custom = quant_profile is not None or layer_bits is not None or head_bits is not None
+    if quant_profile is None:
+        base_bits = 8 if bits is None else int(bits)
+        if not custom and base_bits not in DENSE_BITS:
+            raise ValueError(f"target bits must be one of {DENSE_BITS} (got {base_bits}): 4-bit attention "
+                             "measurably changes this model's output")
+        if base_bits not in LAYER_DENSE_BITS:
+            raise ValueError(f"base bits must be one of {LAYER_DENSE_BITS} (got {base_bits})")
+        plan = [base_bits] * num_layers
+        resolved_head = base_bits if head_bits is None else int(head_bits)
+        tag = f"uniform{base_bits}" if (layer_bits is None and head_bits is None) else "custom"
+    else:
+        if quant_profile not in INKLING_QUANT_PROFILES:
+            known = ", ".join(sorted(INKLING_QUANT_PROFILES))
+            raise ValueError(f"unknown quant_profile {quant_profile!r}; expected one of: {known}")
+        spec = INKLING_QUANT_PROFILES[quant_profile]
+        if loop_core is not None:
+            core_start, core_end = int(loop_core[0]), int(loop_core[1])
+        elif num_layers == 24:
+            core_start, core_end = 6, 18
+        else:
+            core_start, core_end = num_layers // 4, max(num_layers // 4, num_layers - 2)
+        gate_set = (
+            {int(i) for i in protected_layers}
+            if protected_layers is not None
+            else ({num_layers - 2, num_layers - 1} if num_layers >= 2 else set())
+        )
+        plan = []
+        for idx in range(num_layers):
+            if idx in gate_set:
+                plan.append(spec["gate_bits"])
+            elif core_start <= idx < core_end:
+                plan.append(spec["core_bits"])
+            else:
+                plan.append(spec["outer_bits"])
+        resolved_head = spec["head_bits"] if head_bits is None else int(head_bits)
+        tag = quant_profile if (layer_bits is None and head_bits is None and protected_layers is None) else f"{quant_profile}+custom"
+
+    if layer_bits is not None:
+        for raw_idx, raw_b in layer_bits.items():
+            idx = int(raw_idx)
+            b = int(raw_b)
+            if not (0 <= idx < num_layers):
+                raise ValueError(f"layer index {idx} out of range for {num_layers} layers")
+            if b not in LAYER_DENSE_BITS:
+                raise ValueError(f"layer {idx} bits must be one of {LAYER_DENSE_BITS} (got {b})")
+            plan[idx] = b
+
+    if resolved_head not in HEAD_DENSE_BITS:
+        raise ValueError(f"head_bits must be one of {HEAD_DENSE_BITS} (got {resolved_head})")
+
+    return tuple(plan), resolved_head, tag
+
+
+def install_dense_bits(
+    language_model,
+    bits: int = 8,
+    group_size: int = 64,
+    fast_head: bool = True,
+    *,
+    quant_profile: str | None = None,
+    layer_bits: Mapping[int, int] | None = None,
+    head_bits: int | None = None,
+) -> int:
+    """Quantize IN PLACE (affine, like any ``-8bit`` MLX model) each selected layer's five large
+    attention projections and optionally give the logits a quantized copy of the output head.
+    The experts, the small position / sink projections, the embeddings and the drafter are
+    untouched, and ``lm_head`` itself stays (drafters bind the raw head). Returns how many
+    matrices were quantized.
 
     These are NOT the released weights. Measured on Inkling-2-Mini (M4 Pro, mlx 0.32.4, paired in
     one process; NOTES "Inkling ... quantized in memory"): plain decode 1.26x, a 4-row verify
@@ -1040,8 +1139,10 @@ def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
     max (the released model disagrees with itself in 0.8% between a decode step and a verify
     pass). The 8-bit model's own greedy output, judged by the released weights, has 1.56%
     near-tie mismatches against the released model's own 1.06% (4,608 positions): inside the
-    token-forcing gate's 0.5-point tolerance, at its edge — close, measurably not identical. 4-bit
-    fails that gate (3.65%, 8 large-margin events), so only 8 is accepted.
+    token-forcing gate's 0.5-point tolerance, at its edge — close, measurably not identical.
+    Uniform 4-bit fails that gate (3.65%, 8 large-margin events), so bare ``bits=4`` stays
+    rejected; layer-aware mixed precision is opt-in via ``quant_profile`` or ``layer_bits``
+    (e.g. protecting coherence-gate layers 22-23 in bf16 and keeping 3x loop-core 6-17 at 8-bit).
 
     The head copy keeps fp32 scales and accumulates in fp32, so the logits stay fp32 as the
     checkpoint's ``fwd_output_dtype`` requires. Short calls (decode, verify) go through
@@ -1050,30 +1151,57 @@ def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
     third, bit-identical to it at one row, every verify row equal to its decode row — and from 5
     rows skinny_qmm on the matrix units (flat to 16: an 8-row verify's head 4.24 -> 2.18 ms; within
     2e-6 of head_q8_f32)."""
-    if bits not in DENSE_BITS:
-        raise ValueError(f"target bits must be one of {DENSE_BITS} (got {bits}): 4-bit attention "
-                         "measurably changes this model's output")
     lm = language_model
+    layers = lm.model.layers
+    loop = getattr(lm.model, "loop", None)
+    loop_core = (int(loop.core_start), int(loop.core_end)) if loop is not None else None
+    plan_layers, plan_head, tag = resolve_dense_bit_plan(
+        len(layers),
+        bits=bits,
+        quant_profile=quant_profile,
+        layer_bits=layer_bits,
+        head_bits=head_bits,
+        loop_core=loop_core,
+    )
+    summary_bits = max((*plan_layers, plan_head), default=0)
+    policy = {
+        "tag": tag,
+        "layer_bits": list(plan_layers),
+        "head_bits": plan_head,
+        "group_size": int(group_size),
+    }
+
+    existing_policy = lm.__dict__.get(_DENSE_POLICY)
+    if existing_policy is not None:
+        if existing_policy != policy:
+            raise ValueError(
+                "this model's dense weights are already quantized with policy "
+                f"{existing_policy['tag']!r} (requested {tag!r})"
+            )
+        return 0
     if lm.__dict__.get(_DENSE):
-        if lm.__dict__[_DENSE] != bits:
+        if lm.__dict__[_DENSE] != summary_bits or any(b != summary_bits for b in plan_layers) or plan_head != summary_bits:
             raise ValueError("this model's dense weights are already quantized to "
                              f"{lm.__dict__[_DENSE]} bits")
         return 0
+
     n = 0
-    for layer in lm.model.layers:
+    for layer, lbits in zip(layers, plan_layers):
+        if lbits == 0:
+            continue
         attn = getattr(layer, "self_attn", None)
         for name in DENSE_PROJECTIONS:
             lin = getattr(attn, name, None) if attn is not None else None
             if type(lin) is not nn.Linear or lin.weight.shape[1] % group_size:
                 continue
-            q = nn.QuantizedLinear.from_linear(lin, group_size=group_size, bits=bits)
+            q = nn.QuantizedLinear.from_linear(lin, group_size=group_size, bits=lbits)
             mx.eval(q.parameters())
             setattr(attn, name, q)
             n += 1
     head = getattr(lm, "lm_head", None)
-    if (type(head) is nn.Linear and "bias" not in head
+    if (plan_head > 0 and type(head) is nn.Linear and "bias" not in head
             and head.weight.shape[1] % group_size == 0):
-        qh = nn.QuantizedLinear.from_linear(head, group_size=group_size, bits=bits)
+        qh = nn.QuantizedLinear.from_linear(head, group_size=group_size, bits=plan_head)
         qh.scales = qh.scales.astype(mx.float32)
         qh.biases = qh.biases.astype(mx.float32)
         mx.eval(qh.parameters())
@@ -1100,7 +1228,8 @@ def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
 
         lm._logits_from_norm = types.MethodType(_logits_from_norm, lm)
         n += 1
-    lm.__dict__[_DENSE] = bits
+    lm.__dict__[_DENSE] = summary_bits
+    lm.__dict__[_DENSE_POLICY] = policy
     mx.clear_cache()                            # hand the replaced bf16 matrices back
     return n
 
@@ -1108,6 +1237,12 @@ def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
 def dense_bits(language_model) -> int:
     """The bits :func:`install_dense_bits` left this model's dense weights at (0 = as released)."""
     return int(language_model.__dict__.get(_DENSE, 0))
+
+
+def dense_policy(language_model) -> dict | None:
+    """The per-layer dense quantization policy installed by :func:`install_dense_bits`, or None."""
+    pol = language_model.__dict__.get(_DENSE_POLICY)
+    return dict(pol) if pol is not None else None
 
 
 def dense_head(language_model):
