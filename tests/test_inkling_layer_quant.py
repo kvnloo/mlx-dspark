@@ -21,6 +21,12 @@ def test_resolve_dense_bit_plan_inkling2_mini_24_layers():
     assert pg_layers[22:] == (0, 0)
     assert pg_head == 8 and pg_tag == "protect_gate"
 
+    c6_layers, c6_head, c6_tag = K.resolve_dense_bit_plan(24, quant_profile="core_6_outer_8")
+    assert c6_layers[0:6] == (8,) * 6
+    assert c6_layers[6:18] == (6,) * 12
+    assert c6_layers[18:24] == (8,) * 6
+    assert c6_head == 8 and c6_tag == "core_6_outer_8"
+
     m6_layers, m6_head, m6_tag = K.resolve_dense_bit_plan(24, quant_profile="loop_mixed_6_8")
     assert m6_layers[0:6] == (6,) * 6
     assert m6_layers[6:18] == (8,) * 12

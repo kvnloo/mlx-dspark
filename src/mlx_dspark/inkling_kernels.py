@@ -1031,11 +1031,13 @@ _DENSE_HEAD_KERNEL = "_mlx_dspark_dense_head_kernel"     # head_q8_f32 serves sh
 # Named Inkling-2-Mini sensitivity-aware dense quantization profiles:
 # - uniform8: legacy uniform 8-bit on every layer and the output head
 # - protect_gate: keep final coherence/thinking-trigger layers (22-23 on Inkling-2-Mini) in bf16
+# - core_6_outer_8: 3x loop-core (6-17, 75% of visits) at 6-bit, outer layers (0-5, 18-23) + head 8-bit
 # - loop_mixed_6_8: 1x prelude/coda layers at 6-bit, 3x loop-core (6-17) at 8-bit, gate (22-23) bf16
 # - loop_mixed_4_8: 1x prelude/coda layers at 4-bit, 3x loop-core (6-17) at 8-bit, gate (22-23) bf16
 INKLING_QUANT_PROFILES: dict[str, dict[str, int]] = {
     "uniform8": {"outer_bits": 8, "core_bits": 8, "gate_bits": 8, "head_bits": 8},
     "protect_gate": {"outer_bits": 8, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
+    "core_6_outer_8": {"outer_bits": 8, "core_bits": 6, "gate_bits": 8, "head_bits": 8},
     "loop_mixed_6_8": {"outer_bits": 6, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
     "loop_mixed_4_8": {"outer_bits": 4, "core_bits": 8, "gate_bits": 0, "head_bits": 8},
 }
