@@ -124,3 +124,59 @@ def test_octave_inkling_bench_cli_dry_run_and_layer_bits_json(tmp_path):
     )
     assert bad.returncode == 2
     assert json.loads(bad.stdout.strip().splitlines()[-1])["ok"] is False
+
+
+def test_inkling_quant_ab_scoring_abba_and_dry_run(tmp_path):
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "inkling_quant_ab.py"
+    spec = importlib.util.spec_from_file_location("inkling_quant_ab_mod", script)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    fid = mod.score_token_forcing(
+        ref_top1=[1, 2, 3, 4, 5],
+        ref_margins=[0.9, 0.08, 0.7, 0.05, 1.2],
+        cand_top1=[1, 9, 3, 8, 7],
+    )
+    assert fid["positions"] == 5
+    assert fid["mismatches"] == 3
+    assert fid["large_margin_mismatches"] == 1
+    assert fid["near_tie_mismatch_pct"] == pytest.approx(40.0)
+    assert fid["margin_max"] == pytest.approx(1.2)
+
+    abba = mod.summarize_abba([36.0, 36.2, 35.8], [46.8, 47.0, 46.6])
+    assert abba["pairs"] == 3
+    assert abba["speedup_median"] > 1.29
+
+    md = mod.render_markdown_table([
+        {
+            "profile": "protect_gate",
+            "decode_tok_s": 46.8,
+            "speedup_median": 1.30,
+            "mismatch_pct": 1.10,
+            "large_margin_mismatches": 0,
+        },
+        {
+            "profile": "loop_mixed_4_8",
+            "decode_tok_s": 51.0,
+            "speedup_median": 1.42,
+            "mismatch_pct": 2.10,
+            "large_margin_mismatches": 2,
+        },
+    ])
+    assert "| `protect_gate` |" in md and "| PASS |" in md
+    assert "| `loop_mixed_4_8` |" in md and "| FAIL |" in md
+
+    bits_file = tmp_path / "bits.json"
+    bits_file.write_text(json.dumps({"layer_bits": [8] * 22 + [0, 0], "head_bits": 8}), encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, str(script), "--dry-run", "--profiles", "uniform8", "protect_gate", "--layer-bits-json", str(bits_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    assert out["ok"] is True and len(out["plans"]) == 3
