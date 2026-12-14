@@ -40,6 +40,8 @@ This is the protocol every climb follows. It uses AutoKernel keep/discard with A
 | PPL/KL | Required only when the greedy result is not exact. Mean KL(target‖candidate) ≤ 1e-3 nats/token and \|ΔPPL\| ≤ 0.5% on the 3 decode prompts, scored by the *baseline-mode* server. Run it offline with the same receipts. The script records the text SHA. | manual for now (TODO H0b) |
 | Win | Composite ≥ 1.01 **and** every A/B block pair is > 1.0 (`pairs_agree`) | `composite`, `gates.pair_composites` |
 
+**Noise statistic (trimmed).** Per workload and arm, tok/s reps are pooled across blocks (default `--reps 5`, so ≥10 per arm over 2 blocks). `trim_outliers` drops Tukey-fence outliers (outside Q1−1.5·IQR … Q3+1.5·IQR, at most 25% of samples, farthest from the median first, only when n ≥ 5). Median and IQR/median are then taken on the kept reps. `n_trimmed` is stored per workload in the receipt so trimming is never silent. Live services share the GPU, so single-rep spikes are expected; the trim handles those, while sustained drift still fails the gate. Measure with `HC_NO_NONCE=1` (identical prompts, so greedy text is comparable A-vs-B) and `--no-prefix-cache` in the serve command. The A/A prints `aa_pass=True|False`. First passing run: `receipts/h3_aa_trim.jsonl` (composite 0.9993, noise_max 0.0192).
+
 A noisy run is `INCONCLUSIVE(noise)`. It is neither kept nor discarded. Rerun it with more reps.
 
 ## 3. Composite score

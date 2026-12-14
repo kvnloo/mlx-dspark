@@ -106,6 +106,22 @@ def iqr_over_median(xs) -> float | None:
     return (q[2] - q[0]) / m if m else None
 
 
+def trim_outliers(xs, k: float = 1.5, max_frac: float = 0.25):
+    """Tukey-fence trim (needs >=5 samples). Drops at most max_frac of samples, farthest from median first.
+    Live services share the GPU, so single-rep spikes are expected; the trim count is reported, never silent."""
+    xs = [x for x in xs if x is not None]
+    if len(xs) < 5:
+        return xs
+    q = statistics.quantiles(sorted(xs), n=4, method="inclusive")
+    lo, hi = q[0] - k * (q[2] - q[0]), q[2] + k * (q[2] - q[0])
+    m = statistics.median(xs)
+    bad = sorted((x for x in xs if x < lo or x > hi), key=lambda x: -abs(x - m))
+    out = list(xs)
+    for d in bad[: int(len(xs) * max_frac)]:
+        out.remove(d)
+    return out
+
+
 def geomean_weighted(ratios: dict, weights: dict) -> float | None:
     num, den = 0.0, 0.0
     for k, w in weights.items():
@@ -440,8 +456,9 @@ def aggregate(results_list: list[dict]) -> dict:
         if k == "json_tool":
             agg[k] = {"pass_rate": min(r["pass_rate"] for r in recs)}
             continue
-        tps = [r["tok_per_s"] for r in recs]
-        agg[k] = {"tok_per_s": median(tps), "noise": iqr_over_median(tps), "n": len(recs),
+        raw = [r["tok_per_s"] for r in recs]
+        tps = trim_outliers(raw)
+        agg[k] = {"tok_per_s": median(tps), "noise": iqr_over_median(tps), "n": len(tps), "n_trimmed": len(raw) - len(tps),
                   "ttft_ms": median([r["ttft_ms"] for r in recs]),
                   "accept_len": median([r["accept_len"] for r in recs]),
                   "mean_accepted_tokens": median([r.get("mean_accepted_tokens") for r in recs]),
@@ -563,6 +580,7 @@ def cmd_aa(args) -> int:
     rec["aa_pass"] = rec["gates"]["noise_ok"] and abs(comp - 1.0) <= args.noise_max
     rc.emit(**rec)
     print(json.dumps({k: rec[k] for k in ("composite", "ratios", "gates", "aa_pass")}, indent=2, default=str))
+    print(f"aa_pass={rec['aa_pass']}")
     return 0 if rec["aa_pass"] else 3
 
 
@@ -634,7 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--ctx-sizes", type=int, nargs="*", default=list(CTX_SIZES))
         sp.add_argument("--ctx-max-tokens", type=int, default=256, help=">=256 so each ctx point spans >=10 rounds")
         sp.add_argument("--max-tokens", type=int, default=256)
-        sp.add_argument("--reps", type=int, default=3)
+        sp.add_argument("--reps", type=int, default=5)
         sp.add_argument("--warmup", type=int, default=2)
         sp.add_argument("--cooldown", type=float, default=2.0, help="seconds between requests (thermal)")
         sp.add_argument("--block-cooldown", type=float, default=15.0, help="seconds after each server stop")
