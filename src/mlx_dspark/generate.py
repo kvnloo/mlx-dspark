@@ -17,6 +17,7 @@ import contextlib
 import copy
 import functools
 import json
+import os
 import time
 import weakref
 from dataclasses import dataclass
@@ -37,6 +38,9 @@ TAP = None  # set from drafter config at call time
 # round: draft, verify and the accept test (see _spec_sample_accept_arr). False = the
 # two-phase round (draft synced before the verify is built, accept on the host): the A/B.
 SAMPLED_ONE_SYNC = True
+# H0 attribution mode (greedy chain rounds): sync after the draft so draft/verify GPU time
+# separate. Off by default — it removes the draft/verify graph-build overlap.
+PHASE_PROFILE = os.environ.get("MLX_DSPARK_PHASE_PROFILE") == "1"
 
 SMALL_M_IDS = None  # QuantizedLinear instances (by id) routed through the small-M MMA
 # kernel for verify-window forwards (4-bit 5-16 rows, 8-bit 6-16; see small_m_qmm.py). None disables.
@@ -968,6 +972,8 @@ def dflash_generate(
             pending = out_ids[-1]
             st.update(out_ids)
             continue
+        _ph = {}                         # H0 per-round phase timings (ms), see telemetry.py
+        _t_r = time.perf_counter()
         # ---- draft full-width block; feeding pending_ctx appends exactly the just-
         # committed positions to the draft KV cache (DFlash caches only ctx KV, never
         # block KV) -> correct absolute RoPE offsets, no trim needed.
@@ -1066,16 +1072,31 @@ def dflash_generate(
             # the verify graph (~3.4 ms of graph construction the GPU used to sit idle for —
             # measured +4.2% decode on Qwen3.8-27B-4bit, token-identical). Pure scheduling.
             mx.async_eval(draft_arr)
+            if PHASE_PROFILE:
+                mx.eval(draft_arr)       # serialises draft | verify so each GPU phase is timed
+            _t_d = time.perf_counter()
             verify_ids = mx.concatenate(
                 [mx.array([pending], dtype=draft_arr.dtype), draft_arr]).reshape(1, -1)
             v_logits, v_fused = target_model.verify(verify_ids, cache, tap)
             tt_arr = mx.argmax(v_logits[0], axis=-1)
             match = (draft_arr == tt_arr[: draft_arr.shape[0]]).astype(mx.int32)
             n_arr = mx.cumprod(match).sum()
+            _t_b = time.perf_counter()
             mx.eval(n_arr, tt_arr, draft_arr)
+            _t_s = time.perf_counter()
             n = int(n_arr.item())
             drafted = draft_arr.tolist()
             tt = tt_arr.tolist()
+            _t_h = time.perf_counter()
+            # Default (overlapped) mode: draft_ms = draft graph build + dispatch, verify_build_ms
+            # = verify graph build, gpu_wait_ms = blocked in mx.eval (draft tail + verify on
+            # GPU), host_sync_ms = .item()/.tolist() after eval. MLX_DSPARK_PHASE_PROFILE=1
+            # makes draft_ms the real draft GPU time and verify_ms the real verify time
+            # (loses the draft/verify-build overlap, so tok/s drops; use for attribution only).
+            _ph = {"draft_ms": (_t_d - _t_r) * 1e3, "verify_build_ms": (_t_b - _t_d) * 1e3,
+                   "gpu_wait_ms": (_t_s - _t_b) * 1e3, "host_sync_ms": (_t_h - _t_s) * 1e3}
+            if PHASE_PROFILE:
+                _ph["verify_ms"] = _ph["verify_build_ms"] + _ph["gpu_wait_ms"]
             committed = drafted[:n] + [tt[n]]            # accepted prefix + bonus
         if track:
             _keep(drafter._ctx_rows)                     # the ctx rows this round's draft appended
@@ -1084,12 +1105,6 @@ def dflash_generate(
         if cap_controller is not None:
             # a tree's accept depth is bounded by the lattice depth (cap), not its node count
             cap_controller.update(n, cap if tree_path is not None else len(drafted))
-        if on_round is not None:
-            # a tree's nodes are not chain positions: report the lattice depth (cap) so the
-            # per-position acceptance telemetry stays a chain-position histogram
-            on_round(drafted=min(len(drafted), cap) if tree_path is not None else len(drafted),
-                     accepted=n, committed=len(committed),
-                     cap=cap, source="tree" if branched else "drafter")
 
         # ---- update target cache + draft ctx ----
         if tree_path is not None:
@@ -1098,6 +1113,14 @@ def dflash_generate(
         else:
             target_model.rollback(cache, len(drafted) - n, drafted[:n])
             pending_ctx = v_fused[:, : n + 1, :]         # [anchor, accepted] -> next draft ctx
+        if _ph:
+            _ph["commit_ms"] = (time.perf_counter() - _t_h) * 1e3
+        if on_round is not None:
+            # a tree's nodes are not chain positions: report the lattice depth (cap) so the
+            # per-position acceptance telemetry stays a chain-position histogram
+            on_round(drafted=min(len(drafted), cap) if tree_path is not None else len(drafted),
+                     accepted=n, committed=len(committed),
+                     cap=cap, source="tree" if branched else "drafter", **_ph)
 
         appended = []
         for tok in committed:

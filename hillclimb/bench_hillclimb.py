@@ -48,7 +48,8 @@ CTX_SIZES = (512, 2048, 4096, 8192)
 # composite weights (geomean of ratios vs baseline; TTFT enters inverted)
 WEIGHTS = {"code": 0.20, "math": 0.20, "chat": 0.20, "ctx4096": 0.15, "ctx8192": 0.15,
            "ttft_ctx4096": 0.10}
-PHASES = ("draft_ms", "verify_ms", "commit_ms", "python_overhead_ms")
+PHASES = ("draft_ms", "verify_build_ms", "gpu_wait_ms", "host_sync_ms", "commit_ms",
+          "verify_ms")  # verify_ms only under MLX_DSPARK_PHASE_PROFILE=1
 
 
 # ------------------------------------------------------------------ utilities
@@ -267,7 +268,9 @@ def _ctx_prompt(tokens: int) -> str:
     body = "".join(f"def helper_{i}(x):\n    # utility {i}\n    return (x * {i} + 17) % 1009\n\n"
                    for i in range(max(1, tokens // 22)))
     return _TPL.format(q="Read the module below, then rewrite helper_0..helper_7 as one vectorised "
-                         "function with a docstring and explain each change.\n\n" + body)
+                         "function with a docstring, then write a long, detailed prose review of "
+                         "the whole module (at least 800 words) covering correctness, style and "
+                         "performance of every helper.\n\n" + body)
 
 
 def load_workloads(fixtures: Path | None, ctx_sizes, ctx_max_tokens: int, decode_max_tokens: int):
@@ -283,7 +286,9 @@ def load_workloads(fixtures: Path | None, ctx_sizes, ctx_max_tokens: int, decode
     # Context sweep: NEVER the 64-token Wave-1 fixture (2-3 rounds => quantized timing).
     ctx_fx = json.loads((fx / "ctx_sweep.json").read_text())["sizes"] if fx and (fx / "ctx_sweep.json").exists() else {}
     for n in ctx_sizes:
-        p = ctx_fx.get(str(n)) or _ctx_prompt(n)
+        # Wave-1 ctx prompts end the answer after ~30 tokens (quantized timing); the built-in
+        # prompt asks for an 800-word review so 256 tokens are actually generated.
+        p = _ctx_prompt(n)
         wl[f"ctx{n}"] = {"prompt": p, "max_tokens": ctx_max_tokens, "ctx": n}
     oracle = None
     if fx and (fx / "json_tool.json").exists():
@@ -293,6 +298,10 @@ def load_workloads(fixtures: Path | None, ctx_sizes, ctx_max_tokens: int, decode
 
 def nonce(name: str, rep: int, salt: str) -> str:
     # Unique leading bytes defeat prefix-cache reuse so every rep measures prefill + decode.
+    # HC_NO_NONCE=1 (use with serve --no-prefix-cache): identical prompt every rep, so greedy
+    # output and accept lengths are identical and the only variance left is the hardware.
+    if os.environ.get("HC_NO_NONCE") == "1":
+        return ""
     return f"<!-- hc {name} r{rep} {salt} -->\n"
 
 

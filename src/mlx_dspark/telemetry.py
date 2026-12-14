@@ -211,9 +211,12 @@ class RoundRecorder:
         self._t = time.perf_counter()
 
     def __call__(self, *, drafted: int, accepted: int, committed: int,
-                 cap: int | None = None, source: str = "drafter") -> None:
+                 cap: int | None = None, source: str = "drafter", **phases: float) -> None:
         now = time.perf_counter()
+        # H0 phase split (draft_ms, verify_build_ms, gpu_wait_ms, host_sync_ms, commit_ms and,
+        # in profile mode, verify_ms); only greedy chain rounds emit it — others stay absent.
         self.log.record({
+            **{k: round(v, 3) for k, v in phases.items()},
             "req": self.request_id,
             "mode": self.mode,
             "i": self._i,
