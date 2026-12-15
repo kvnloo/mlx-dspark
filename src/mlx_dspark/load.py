@@ -1282,6 +1282,11 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
                 f"https://github.com/ARahim3/mlx-dspark/issues{hint}"
             ) from e
         tokenizer = getattr(processor, "tokenizer", processor)
+    from .scale_dtype import check_at_load
+
+    # scales/biases in another float dtype than the activations push MLX's quantized matmuls
+    # onto the float32 kernel: warn (attribute reads only), cast with MLX_DSPARK_UNIFY_SCALE_DTYPE=1
+    check_at_load(model, str(repo_or_path))
     target = Target(model, tokenizer, kv_bits=kv_bits, kv_group_size=kv_group_size,
                     target_bits=target_bits)
     if require_tap:

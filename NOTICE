@@ -114,6 +114,17 @@ at runtime from their publisher.
 
 ---
 
+Scale / bias dtype check (credit; no third-party code included)
+---------------------------------------------------------------
+
+`src/mlx_dspark/scale_dtype.py` is mlx-dspark's own implementation of a finding from
+itsthecsguy/loopy (https://github.com/itsthecsguy/loopy, MIT / Apache License 2.0;
+`scripts/inkling2_base_mlx/README.md`, "Fast MLX runner"): float16 quantized scales and
+biases under bfloat16 activations push MLX's quantized matmuls (`gather_qmm`) off their fast
+kernel — 95.5 ms per 48 MoE visits, 8.3 ms after re-storing them as bfloat16.
+
+---
+
 Target models (Gemma-4, Qwen3) are downloaded at runtime from their respective
 publishers and are subject to their own licenses (e.g. the Gemma Terms of Use and the
 Qwen license).

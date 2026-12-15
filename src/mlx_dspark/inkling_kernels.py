@@ -1076,6 +1076,7 @@ def install_dense_bits(language_model, bits: int = 8, group_size: int = 64,
         qh = nn.QuantizedLinear.from_linear(head, group_size=group_size, bits=bits)
         qh.scales = qh.scales.astype(mx.float32)
         qh.biases = qh.biases.astype(mx.float32)
+        qh._mlx_dspark_keep_scale_dtype = True  # fp32 on purpose (scale_dtype skips it)
         mx.eval(qh.parameters())
         lm.__dict__[_DENSE_HEAD] = qh           # the model's own lm_head stays as released
         lm.__dict__[_DENSE_HEAD_KERNEL] = bool(fast_head) and head_q8_ok(qh)

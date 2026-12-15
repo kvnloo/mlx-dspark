@@ -140,6 +140,7 @@ def _dflash_head_copy(lm, bits: int):
         return held[1]
     q = nn.QuantizedLinear.from_linear(lm.lm_head, group_size=64, bits=bits)
     q.scales, q.biases = q.scales.astype(mx.float32), q.biases.astype(mx.float32)
+    q._mlx_dspark_keep_scale_dtype = True       # fp32 on purpose (scale_dtype skips it)
     mx.eval(q.parameters())
     lm.__dict__[_DFLASH_HEAD] = (bits, q, lm.lm_head.weight)
     return q
