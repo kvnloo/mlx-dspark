@@ -470,6 +470,17 @@ def cmd_serve(argv: list[str]) -> None:
     ap.add_argument("--prefix-cache-slots", type=int, default=2,
                     help="number of conversations kept in the prefix cache LRU (default 2, "
                          "so an agent and a chat don't evict each other every turn)")
+    ap.add_argument("--prefix-cache-eviction", choices=("lru", "gds"), default="lru",
+                    help="slot eviction policy: lru (default) or gds — unit Greedy-Dual-Size "
+                         "(FlashStates): evict the slot whose re-prefill saves the least "
+                         "time per byte, so short noisy requests stop displacing long "
+                         "conversations")
+    ap.add_argument("--prefix-cache-leaf-last", action="store_true",
+                    help="3-tier eviction protection: dead slots first, then interior / idle "
+                         "slots, active leaves and shared branch points last (default off)")
+    ap.add_argument("--prefix-cache-leaf-idle-seconds", type=float, default=60.0, metavar="S",
+                    help="with --prefix-cache-leaf-last: a leaf unused for this long is "
+                         "demoted to the interior tier (default 60)")
     ap.add_argument("--prefix-cache-rungs", type=int, default=8192, metavar="N",
                     help="checkpoint-mode prefix caching (hybrid/recurrent targets, wrapped "
                          "gemma-4): also snapshot the recurrent state every N prompt tokens, "
@@ -576,6 +587,9 @@ def cmd_serve(argv: list[str]) -> None:
         "default_top_k": args.default_top_k,
         "prefix_cache_slots": args.prefix_cache_slots,
         "prefix_cache_rungs": args.prefix_cache_rungs,
+        "prefix_cache_eviction": args.prefix_cache_eviction,
+        "prefix_cache_leaf_last": args.prefix_cache_leaf_last,
+        "prefix_cache_leaf_idle_seconds": args.prefix_cache_leaf_idle_seconds,
         "lookup_drafts": args.lookup_drafts,     # None = per-pair registry default
         "lookup_long_draft": args.lookup_long_draft,
         "tree": args.tree,                       # auto = derived per pair + machine
