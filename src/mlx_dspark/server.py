@@ -418,6 +418,9 @@ class Engine:
         max_tokens_cap: int = 32768,
         prefix_cache_slots: int = 2,
         prefix_cache_rungs: int = 8192,
+        prefix_cache_eviction: str = "lru",
+        prefix_cache_leaf_last: bool = False,
+        prefix_cache_leaf_idle_seconds: float = 60.0,
         lookup_drafts: bool = True,
         lookup_long_draft: int = 32,
         wired_limit: bool = False,
@@ -452,6 +455,9 @@ class Engine:
         self.default_max_tokens = default_max_tokens
         self.max_tokens_cap = max_tokens_cap
         self.prefix_cache_slots = max(1, prefix_cache_slots)
+        self.prefix_cache_eviction = prefix_cache_eviction      # "lru" | "gds" (FlashStates)
+        self.prefix_cache_leaf_last = bool(prefix_cache_leaf_last)
+        self.prefix_cache_leaf_idle_seconds = float(prefix_cache_leaf_idle_seconds)
         self.prefix_cache_rungs = max(0, prefix_cache_rungs)  # interior-snapshot spacing
         #   (tokens) for checkpoint-mode prefix caching; 0 disables rungs (see prefix_cache)
         self._boundary_probes_cache = None                 # [(gen-suffix tail ids, unstable)]
@@ -541,7 +547,11 @@ class Engine:
             checkpoint = True
         return PrefixCache(self.target.make_cache, make_ctx,
                            l2_dir=l2_dir, max_ram_bytes=max(0, max_ram_mb) * 1024 * 1024,
-                           slots=self.prefix_cache_slots, checkpoint=checkpoint)
+                           slots=self.prefix_cache_slots, checkpoint=checkpoint,
+                           eviction=getattr(self, "prefix_cache_eviction", "lru"),
+                           leaf_last=getattr(self, "prefix_cache_leaf_last", False),
+                           leaf_idle_seconds=getattr(self, "prefix_cache_leaf_idle_seconds",
+                                                     60.0))
 
     def _boundary_probes(self) -> list[tuple[list[int], int]]:
         """Per-chat-template measurement of the *stable prompt boundary* for checkpoint-mode
@@ -707,6 +717,9 @@ class Engine:
         default_top_k: int | None = None,
         prefix_cache_slots: int = 2,
         prefix_cache_rungs: int = 8192,
+        prefix_cache_eviction: str = "lru",
+        prefix_cache_leaf_last: bool = False,
+        prefix_cache_leaf_idle_seconds: float = 60.0,
         lookup_drafts: bool | None = None,       # None = this pair's registry default
         lookup_long_draft: int = 32,
         tree: str | int | None = "auto",         # dflash tree verify: auto/on/off/N nodes
@@ -932,7 +945,11 @@ class Engine:
                   sampling_defaults=sampling_defaults,
                   default_max_tokens=default_max_tokens, max_tokens_cap=max_tokens_cap,
                   prefix_cache_slots=prefix_cache_slots,
-                  prefix_cache_rungs=prefix_cache_rungs, lookup_drafts=lookup_drafts,
+                  prefix_cache_rungs=prefix_cache_rungs,
+                  prefix_cache_eviction=prefix_cache_eviction,
+                  prefix_cache_leaf_last=prefix_cache_leaf_last,
+                  prefix_cache_leaf_idle_seconds=prefix_cache_leaf_idle_seconds,
+                  lookup_drafts=lookup_drafts,
                   lookup_long_draft=lookup_long_draft,
                   wired_limit=wired_limit,
                   context_window=window,

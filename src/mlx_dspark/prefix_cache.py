@@ -68,7 +68,11 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import math
 import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import mlx.core as mx
 
@@ -233,6 +237,33 @@ def _snapshot_ram_bytes(snapshot) -> int:
     return total
 
 
+@dataclass(frozen=True)
+class PrefillCostModel:
+    """Seconds to prefill tokens ``(a, b]`` given the state at ``a`` (FlashStates fit): a linear
+    term plus an attention-quadratic term. Defaults are the published fit; re-fit per machine.
+    Fails closed: coefficients must be finite and >= 0, at least one > 0."""
+
+    per_token: float = 1.862e-5
+    per_token_per_100k: float = 3.33e-6
+
+    def __post_init__(self) -> None:
+        for name in ("per_token", "per_token_per_100k"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{name} must be a finite number >= 0, got {v!r}")
+        if not (self.per_token > 0 or self.per_token_per_100k > 0):
+            raise ValueError("at least one PrefillCostModel coefficient must be > 0")
+
+    def seconds(self, a: int, b: int) -> float:
+        if b <= a:
+            return 0.0
+        return (b - a) * self.per_token + self.per_token_per_100k * (b * b - a * a) / 2e5
+
+
+_DEAD, _INNER, _LEAF = 0, 1, 2     # eviction tiers: lowest is evicted first
+
+
 class _Slot:
     """One cached conversation: its token record + the caches holding that prefix's KV.
 
@@ -242,10 +273,12 @@ class _Slot:
     positions where the non-trimmable layer states were captured, enabling partial reuse
     below the boundary (trimmable layers come from ``snapshot`` trimmed back)."""
 
-    __slots__ = ("cache", "ctx", "nontrim", "rungs", "sid", "snapshot", "spilled", "tokens")
+    __slots__ = ("cache", "ctx", "dead", "last_used", "nontrim", "parent_sid", "rungs",
+                 "session_id", "sid", "snapshot", "spilled", "stamp", "tokens")
 
     def __init__(self, tokens, cache, ctx, sid: int, snapshot=None, rungs=None,
-                 nontrim=None):
+                 nontrim=None, session_id: str | None = None, parent_sid: int | None = None,
+                 last_used: float = 0.0, stamp: float = 0.0):
         self.tokens: list[int] = tokens
         self.cache = cache            # None while spilled to disk, or for a checkpoint slot
         self.ctx = ctx
@@ -254,6 +287,12 @@ class _Slot:
         self.snapshot = snapshot      # not None => checkpoint slot
         self.rungs: dict = rungs or {}   # pos -> [(layer_idx, state, meta_state)]
         self.nontrim: list[int] = nontrim or []   # layer idxs non-trimmable at snapshot time
+        # FlashStates / EvolvingInfra bookkeeping (inert under the default LRU policy)
+        self.session_id = session_id  # owning agent session, if the caller told us
+        self.parent_sid = parent_sid  # sid of the deepest live ancestor slot at insert time
+        self.last_used = last_used    # policy clock at last store/acquire (idle-leaf demotion)
+        self.dead = False             # never-reused: evicted before anything live
+        self.stamp = stamp            # GDS inflation clock L at store/acquire
 
 
 def _released(*_args, **_kwargs):
@@ -266,7 +305,24 @@ class PrefixCache:
     def __init__(self, make_cache, make_ctx=None, *, min_reuse: int = 16,
                  l2_dir: str | None = None, max_ram_bytes: int = 0, slots: int = 2,
                  checkpoint: bool = False, max_rungs: int = 8, warn_keep_rungs: int = 2,
-                 min_slot_tokens: int = 1024):
+                 min_slot_tokens: int = 1024, eviction: str = "lru",
+                 cost_model: PrefillCostModel | None = None, leaf_last: bool = False,
+                 leaf_idle_seconds: float = 60.0, clock: Callable[[], float] | None = None,
+                 enforce_ram: bool = False):
+        if eviction not in ("lru", "gds"):
+            raise ValueError(f"eviction must be 'lru' or 'gds', got {eviction!r}")
+        if isinstance(leaf_idle_seconds, bool) or not isinstance(leaf_idle_seconds, (int, float)) \
+                or not math.isfinite(leaf_idle_seconds) or leaf_idle_seconds < 0.0:
+            raise ValueError("leaf_idle_seconds must be a finite number >= 0")
+        self.eviction = eviction              # "lru" (default) | "gds" (unit Greedy-Dual-Size)
+        self.leaf_last = bool(leaf_last)      # 3-tier DEAD < INNER < LEAF protection
+        self.leaf_idle_seconds = float(leaf_idle_seconds)
+        self.enforce_ram = bool(enforce_ram)  # hard RAM budget even without an L2 dir (opt-in)
+        self.cost_model = cost_model or PrefillCostModel()
+        self._clock = clock or time.monotonic
+        self._gds_L = 0.0                     # GDS inflation clock; rises on LEAF evictions only
+        self.dead_evictions = self.inner_evictions = self.leaf_evictions = 0
+        self.compaction_evictions = self.session_evictions = 0
         self.make_cache = make_cache          # () -> list[target layer cache]
         self.make_ctx = make_ctx              # () -> list[CtxCache] | None (None for baseline)
         self.min_reuse = max(1, min_reuse)
@@ -289,7 +345,7 @@ class PrefixCache:
             os.makedirs(l2_dir, exist_ok=True)
 
     # -- public API (engine calls these under its generation lock) --
-    def acquire(self, prompt_ids: list[int]):
+    def acquire(self, prompt_ids: list[int], session_id: str | None = None):
         """Return ``(cache, ctx, reuse_len)`` for this request — the best-matching slot's
         caches trimmed to the shared prefix, or fresh ones. A trim slot is checked out
         (removed) until ``store()`` re-validates it; checkpoint slots are never checked out
@@ -343,6 +399,7 @@ class PrefixCache:
                             self._pending_rungs.setdefault(r, cap)
                 self._slots.remove(best)
                 self._slots.insert(0, best)          # LRU touch
+                self._touch(best, session_id)
                 self.hits += 1
                 self.reused_tokens += best_len
                 return cache, ctx, best_len
@@ -378,7 +435,8 @@ class PrefixCache:
             return
         self._pending_rungs[pos] = _rung_capture(cache)
 
-    def checkpoint(self, cache, ctx, n_prompt: int, prompt_ids: list[int]) -> None:
+    def checkpoint(self, cache, ctx, n_prompt: int, prompt_ids: list[int],
+                   session_id: str | None = None) -> None:
         """Snapshot the caches at ``n_prompt`` — the ``on_prefill`` hook at the stable
         boundary. Only the first ``n_prompt`` tokens are in the caches at this point, by
         construction: the loops split prefill at the server's marks. Absorbs this prefill's
@@ -393,13 +451,15 @@ class PrefixCache:
             if slot.snapshot is not None and slot.tokens == tokens:
                 slot.rungs.update(rungs)
                 self._cap_rungs(slot)
+                self._touch(slot, session_id)
                 return
         if self._short_prompt_would_evict_long(n_prompt):
             return
         nontrim = [i for i, c in enumerate(cache) if not _layer_trimmable(c)]
         for old in [s for s in self._slots
                     if s.snapshot is not None and len(s.tokens) < n_prompt
-                    and tokens[:len(s.tokens)] == s.tokens]:
+                    and tokens[:len(s.tokens)] == s.tokens
+                    and not (self._policy_active() and self._owned_by_other(s, session_id))]:
             # this prompt extends `old`'s boundary: keep its ladder, demote its boundary to
             # a rung (its non-trimmable states are already in its snapshot), free the rest
             for r, cap in old.rungs.items():
@@ -410,14 +470,19 @@ class PrefixCache:
                 rungs[b] = [(i, snap[i][0], snap[i][1]) for i in old.nontrim]
             self._slots.remove(old)
         slot = _Slot(tokens, None, None, self._next_sid, snapshot=_snapshot(cache, ctx),
-                     rungs=rungs, nontrim=nontrim)
+                     rungs=rungs, nontrim=nontrim, session_id=session_id,
+                     parent_sid=self._parent_sid(tokens), last_used=self._clock(),
+                     stamp=self._gds_L)
         self._next_sid += 1
         self._slots.insert(0, slot)
         self._cap_rungs(slot)
         while len(self._slots) > self.max_slots:
-            self._evict(self._slots.pop())
+            self._evict_one()
+        if self._policy_active() or self.enforce_ram:
+            self._enforce_ram_budget()
 
-    def store(self, cache, ctx, prompt_ids: list[int], token_ids: list[int]) -> None:
+    def store(self, cache, ctx, prompt_ids: list[int], token_ids: list[int],
+              session_id: str | None = None) -> None:
         # the cache holds KV for the prompt + every generated token EXCEPT the last (that one is
         # the pending token, not yet fed through the target) — see the generate loops.
         if not _storable(cache):              # e.g. a RotatingKVCache wrapped mid-generation
@@ -444,17 +509,20 @@ class PrefixCache:
                 c.trim_to(len(tokens))
         if self._short_prompt_would_evict_long(len(tokens)):
             return
-        slot = _Slot(tokens, cache, ctx, self._next_sid)
+        slot = _Slot(tokens, cache, ctx, self._next_sid, session_id=session_id,
+                     parent_sid=self._parent_sid(tokens), last_used=self._clock(),
+                     stamp=self._gds_L)
         self._next_sid += 1
         self._slots.insert(0, slot)
         while len(self._slots) > self.max_slots:
-            self._evict(self._slots.pop())
+            self._evict_one()
         self._maybe_spill()
 
     def reset(self) -> None:
         self._slots = []
         self._pending_rungs = {}
         self._anchor = 0
+        self._gds_L = 0.0
         self._clear_spill_files()
 
     def release(self) -> None:
@@ -488,10 +556,7 @@ class PrefixCache:
         the generation thread; a slot an in-flight request already acquired is not in
         ``_slots`` (acquire removes it; ``store`` re-validates), so nothing live is touched.
         """
-        def slot_bytes(s) -> int:
-            if s.snapshot is not None:
-                return _snapshot_ram_bytes(s.snapshot) + _rung_ram_bytes(s.rungs)
-            return _cache_ram_bytes(s.cache) if s.cache is not None else 0
+        slot_bytes = self._slot_bytes
 
         before = sum(slot_bytes(s) for s in self._slots) + _rung_ram_bytes(self._pending_rungs)
         slots_before = len(self._slots)
@@ -500,6 +565,12 @@ class PrefixCache:
             self.reset()
             action = "emptied"
         else:
+            if self._policy_active():
+                # slots already known to be dead (finished subagents, compacted-away history)
+                # are the cheapest bytes to give back: shed them first, via the same victim
+                # order eviction uses, before touching any live slot's ladder
+                while any(s.dead for s in self._slots):
+                    self._evict_one()
             for s in self._slots:
                 keep = sorted(s.rungs)[:self.warn_keep_rungs]
                 s.rungs = {r: s.rungs[r] for r in keep}
@@ -523,7 +594,14 @@ class PrefixCache:
                           for s in self._slots],
                 "hits": self.hits, "partial_hits": self.partial_hits,
                 "reused_tokens": self.reused_tokens,
-                "l2": bool(self.l2_dir)}
+                "l2": bool(self.l2_dir),
+                "eviction": self.eviction, "leaf_last": self.leaf_last,
+                "dead_evictions": self.dead_evictions,
+                "inner_evictions": self.inner_evictions,
+                "leaf_evictions": self.leaf_evictions,
+                "compaction_evictions": self.compaction_evictions,
+                "session_evictions": self.session_evictions,
+                "gds_clock_L": self._gds_L}
 
     # -- internals --
     def _restore_rung(self, slot: _Slot, r: int):
@@ -551,6 +629,8 @@ class PrefixCache:
         conversations that cost minutes each to rebuild, to cache prompts that re-prefill in
         a few seconds (issue #36). Only fires when the cache is full AND every resident slot
         is that much longer, so a workload of short conversations keeps caching them."""
+        if self.eviction == "gds":      # GDS values short-vs-long by prefill cost / size itself
+            return False
         if n_tokens >= self.min_slot_tokens or len(self._slots) < self.max_slots:
             return False
         return all(len(s.tokens) >= 4 * n_tokens for s in self._slots)
@@ -579,6 +659,9 @@ class PrefixCache:
                 os.remove(p)
 
     def _maybe_spill(self) -> None:
+        if self._policy_active() or self.enforce_ram:
+            self._enforce_ram_budget()
+            return
         if self.max_ram_bytes <= 0 or not self.l2_dir:
             return
         # spill least-recent in-RAM slots until the total fits the budget (never the newest —
@@ -600,6 +683,183 @@ class PrefixCache:
                 self._save_spill(slot)
                 slot.cache = slot.ctx = None
                 slot.spilled = True
+
+    # -- FlashStates (unit-GDS + 3-tier leaf-last) and EvolvingInfra (agent-aware) policy --
+    def _policy_active(self) -> bool:
+        return self.eviction == "gds" or self.leaf_last
+
+    def _slot_bytes(self, s: _Slot) -> int:
+        if s.snapshot is not None:
+            return _snapshot_ram_bytes(s.snapshot) + _rung_ram_bytes(s.rungs)
+        return _cache_ram_bytes(s.cache) if s.cache is not None else 0
+
+    def ram_bytes(self) -> int:
+        """Bytes the slots hold in RAM right now (spilled trim slots hold none)."""
+        return sum(self._slot_bytes(s) for s in self._slots)
+
+    @staticmethod
+    def _is_prefix(short: list[int], long: list[int]) -> bool:
+        return len(short) < len(long) and long[:len(short)] == short
+
+    def _live_children(self, s: _Slot, slots=None) -> list[_Slot]:
+        """Live slots that strictly extend ``s`` (deeper in the same lineage)."""
+        return [t for t in (self._slots if slots is None else slots)
+                if t is not s and not t.dead and self._is_prefix(s.tokens, t.tokens)]
+
+    def _fallback_tokens(self, s: _Slot) -> int:
+        """Length of the deepest live ancestor slot (the state a request falls back to if
+        ``s`` is evicted), or 0."""
+        return max((len(t.tokens) for t in self._slots
+                    if t is not s and not t.dead and self._is_prefix(t.tokens, s.tokens)),
+                   default=0)
+
+    def _parent_sid(self, tokens: list[int]) -> int | None:
+        best = None
+        for t in self._slots:
+            if not t.dead and self._is_prefix(t.tokens, tokens) \
+                    and (best is None or len(t.tokens) > len(best.tokens)):
+                best = t
+        return best.sid if best is not None else None
+
+    @staticmethod
+    def _owned_by_other(s: _Slot, session_id: str | None) -> bool:
+        return (s.session_id is not None and session_id is not None
+                and s.session_id != session_id)
+
+    def _touch(self, s: _Slot, session_id: str | None = None) -> None:
+        s.last_used, s.stamp, s.dead = self._clock(), self._gds_L, False
+        if s.session_id is None and session_id is not None:
+            s.session_id = session_id
+
+    def _tier(self, s: _Slot, now: float) -> int:
+        if s.dead:
+            return _DEAD
+        if not self.leaf_last:
+            return _LEAF
+        live = len(self._live_children(s))
+        if live == 1 or (live == 0 and (now - s.last_used) > self.leaf_idle_seconds):
+            return _INNER     # interior of a growing conversation, or an idle leaf
+        return _LEAF          # fresh leaf, or a branch point shared by >= 2 live children
+
+    def _gds_score(self, s: _Slot) -> float:
+        n = len(s.tokens)
+        fb = self._fallback_tokens(s)
+        gain = 0.0 if (s.dead or n <= fb) else self.cost_model.seconds(fb, n)
+        return s.stamp + gain / max(1.0, self._slot_bytes(s) / 1024.0)
+
+    def _select_victim(self, slots: list[_Slot] | None = None) -> _Slot:
+        """The slot to evict next. Default LRU: the least-recent (list tail), except that
+        slots explicitly marked dead go first. ``gds`` / ``leaf_last``: minimum of
+        ``(tier, score, recency)`` with tiers DEAD < INNER < LEAF."""
+        cand = self._slots if slots is None else slots
+        dead = [s for s in reversed(cand) if s.dead]
+        if self.eviction == "lru" and not self.leaf_last:
+            return dead[0] if dead else cand[-1]
+        now = self._clock()
+        best, best_rank = None, None
+        for pos, s in enumerate(reversed(cand)):      # pos 0 = least recent
+            tier = self._tier(s, now)
+            rank = ((tier, self._gds_score(s), pos) if self.eviction == "gds"
+                    else (tier, pos))
+            if best_rank is None or rank < best_rank:
+                best, best_rank = s, rank
+        return best
+
+    def _evict_one(self) -> None:
+        victim = self._select_victim()
+        tier = self._tier(victim, self._clock())
+        score = self._gds_score(victim) if self.eviction == "gds" else 0.0
+        self._drop_slot(victim)
+        if tier == _DEAD:
+            self.dead_evictions += 1
+        elif tier == _INNER:
+            self.inner_evictions += 1
+        else:
+            self.leaf_evictions += 1
+            if self.eviction == "gds":      # FlashStates: L rises on LEAF evictions ONLY
+                self._gds_L = max(self._gds_L, score)
+
+    def _drop_slot(self, s: _Slot) -> None:
+        self._slots.remove(s)
+        self._evict(s)
+
+    def _enforce_ram_budget(self) -> None:
+        """Policy-mode RAM budget: until the slots fit ``max_ram_bytes``, spill (trim slot with
+        an L2 dir) or drop the cheapest victim — dead, then inner, then lowest GDS value —
+        instead of blindly the oldest. The newest slot is protected unless it is alone."""
+        if self.max_ram_bytes <= 0:
+            return
+        while self.ram_bytes() > self.max_ram_bytes:
+            in_ram = [s for s in self._slots if s.cache is not None or s.snapshot is not None]
+            if not in_ram:
+                return
+            pool = [s for s in in_ram if s is not self._slots[0]] or in_ram
+            victim = self._select_victim(pool)
+            if (self.l2_dir and not victim.dead and victim.snapshot is None
+                    and victim.cache is not None):
+                self._save_spill(victim)
+                victim.cache = victim.ctx = None
+                victim.spilled = True
+                continue
+            tier = self._tier(victim, self._clock())
+            score = self._gds_score(victim) if self.eviction == "gds" else 0.0
+            self._drop_slot(victim)
+            if tier == _DEAD:
+                self.dead_evictions += 1
+            elif tier == _INNER:
+                self.inner_evictions += 1
+            else:
+                self.leaf_evictions += 1
+                if self.eviction == "gds":
+                    self._gds_L = max(self._gds_L, score)
+
+    # -- EvolvingInfra agent-aware hooks --
+    def mark_dead(self, sid: int) -> bool:
+        """Demote slot ``sid`` to the DEAD tier (evicted before anything live). False if no
+        such slot. Any later reuse of the slot revives it."""
+        for s in self._slots:
+            if s.sid == sid:
+                s.dead = True
+                return True
+        return False
+
+    def _session_victims(self, session_id: str, keep: list[int] | None) -> list[_Slot]:
+        cand = [s for s in self._slots if s.session_id == session_id]
+        if keep is not None:
+            cand = [s for s in cand
+                    if not (len(s.tokens) <= len(keep) and keep[:len(s.tokens)] == s.tokens)]
+        changed = True
+        while changed:   # an ancestor of a surviving live slot is a shared branch point: keep it
+            changed = False
+            for s in list(cand):
+                if any(c not in cand for c in self._live_children(s)):
+                    cand.remove(s)
+                    changed = True
+        return cand
+
+    def _retire(self, victims: list[_Slot], immediate: bool, counter: str) -> int:
+        for s in victims:
+            if immediate:
+                self._drop_slot(s)
+                setattr(self, counter, getattr(self, counter) + 1)
+            else:
+                s.dead = True
+        return len(victims)
+
+    def evict_session(self, session_id: str, *, immediate: bool = True) -> int:
+        """A finished agent (e.g. a subagent): drop — or, with ``immediate=False``, mark dead —
+        the slots it owns, except branch points a surviving slot still extends. Returns the
+        number of slots retired."""
+        return self._retire(self._session_victims(session_id, None), immediate,
+                            "session_evictions")
+
+    def on_compaction(self, session_id: str, keep_tokens: list[int] | None = None, *,
+                      immediate: bool = True) -> int:
+        """Context compaction rewrote ``session_id``'s history: its pre-compaction slots are
+        dead. Slots that are a prefix of ``keep_tokens`` and branch points shared with other
+        sessions survive."""
+        return self._retire(self._session_victims(session_id, keep_tokens), immediate,
+                            "compaction_evictions")
 
     # -- L2 SSD spill --
     def _spill_paths(self, sid: int) -> tuple[str, str]:
